@@ -560,6 +560,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn login_cookie_secure_and_authenticated_redirect() {
+        let mut st = test_state().await;
+        let mut auth = (*st.auth).clone();
+        auth.force_hsts = true;
+        st.auth = Arc::new(auth);
+        let app = build_router(st);
+        let owner_tok = "a".repeat(64);
+
+        // 1. 即使开启 force_hsts，纯 HTTP 浏览器登录也不应下发 Secure Cookie，避免浏览器丢弃
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login")
+                    .header("host", "127.0.0.1:9529")
+                    .header("origin", "http://127.0.0.1:9529")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"token": owner_tok}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(cookie.contains("HttpOnly"), "cookie={cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "cookie={cookie}");
+        assert!(!cookie.contains("Secure"), "HTTP login must not set Secure: {cookie}");
+        let sid = cookie.split(';').next().unwrap().to_string();
+
+        // 2. 携带会话 Cookie 访问 / 应返回 200 看板主页
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("cookie", &sid)
+                    .header("accept", "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 3. 已登录访问 /login、/login?next=/accounts、/login?next=/login 应直接重定向到主页或合法 next
+        for (uri, expected) in [
+            ("/login", "/"),
+            ("/login?next=/accounts", "/accounts"),
+            ("/login?next=/login", "/"),
+            ("/login?next=//evil.example.com", "/"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("cookie", &sid)
+                        .header("accept", "text/html")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER, "uri={uri}");
+            assert_eq!(
+                res.headers().get("location").and_then(|v| v.to_str().ok()),
+                Some(expected),
+                "uri={uri}"
+            );
+        }
+
+        // 4. HTTPS Origin 或 X-Forwarded-Proto: https 时正常附带 Secure
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login")
+                    .header("host", "hub.example.com")
+                    .header("origin", "https://hub.example.com")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"token": owner_tok}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let https_cookie = res
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(https_cookie.contains("Secure"), "cookie={https_cookie}");
+    }
+
+    #[tokio::test]
     async fn group_chat_wake_inbox_isolation_merge_and_dissolve() {
         let app = build_router(test_state().await);
         let owner_auth = format!("Bearer {}", "a".repeat(64));
@@ -1504,5 +1610,76 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(&format!("--token {tok2}")));
+
+        // 6. 新成员首次心跳注册自动派发一次性「首次报到与额度上报」任务，且第二次心跳不重复派发
+        let reg1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers")
+                    .header("authorization", format!("Bearer {tok2}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker": "muse-perm", "capabilities": ["image"]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg1.status(), StatusCode::OK);
+        let reg1_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reg1.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert!(reg1_j["onboarding_task_id"].as_str().is_some());
+
+        let reg2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers")
+                    .header("authorization", format!("Bearer {tok2}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker": "muse-perm", "capabilities": ["image"]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reg2_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reg2.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert!(reg2_j["onboarding_task_id"].is_null());
+
+        // muse-perm 调 /api/claim 立刻领到该 onboarding_checkin 任务
+        let cl_onb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/claim")
+                    .header("authorization", format!("Bearer {tok2}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"worker": "muse-perm", "capabilities": ["image"]})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cl_onb.status(), StatusCode::OK);
+        let onb_env: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cl_onb.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(onb_env["context"], "onboarding_checkin");
+        assert_eq!(onb_env["priority"], 850);
     }
 }

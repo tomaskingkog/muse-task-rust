@@ -382,8 +382,65 @@ async fn download_cli_binary(
         .into_response()
 }
 
-async fn login_page() -> impl IntoResponse {
-    Html(render_login_html())
+#[derive(Deserialize, Default)]
+struct LoginPageQuery {
+    next: Option<String>,
+}
+
+fn sanitize_next_path(next: Option<&str>) -> String {
+    match next.map(str::trim) {
+        Some(p)
+            if p.starts_with('/')
+                && !p.starts_with("//")
+                && p != "/login"
+                && !p.starts_with("/login?")
+                && !p.starts_with("/login/") =>
+        {
+            p.to_string()
+        }
+        _ => "/".to_string(),
+    }
+}
+
+fn is_https_request(headers: &HeaderMap, force_hsts: bool) -> bool {
+    let forwarded_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    if forwarded_https {
+        return true;
+    }
+    let origin_scheme = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|o| url::Url::parse(o).ok())
+        .map(|u| u.scheme().to_ascii_lowercase());
+    match origin_scheme.as_deref() {
+        Some("https") => true,
+        // 浏览器明确通过纯 HTTP 发起登录时不下发 Secure，避免浏览器丢弃会话 Cookie 导致无法跳转主页
+        Some("http") => false,
+        _ => force_hsts,
+    }
+}
+
+async fn login_page(
+    Query(q): Query<LoginPageQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    let inner = state.inner.lock().await;
+    if let Some(p) = authenticate(&headers, &state.auth, &inner).await {
+        if p.is_owner() {
+            return (
+                [("cache-control", "no-store")],
+                Redirect::to(&sanitize_next_path(q.next.as_deref())),
+            )
+                .into_response();
+        }
+    }
+    ([("cache-control", "no-store")], Html(render_login_html())).into_response()
 }
 
 fn login_redirect_for(uri: &Uri) -> Redirect {
@@ -391,7 +448,13 @@ fn login_redirect_for(uri: &Uri) -> Redirect {
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    if target == "/" || !target.starts_with('/') || target.starts_with("//") {
+    if target == "/"
+        || !target.starts_with('/')
+        || target.starts_with("//")
+        || target == "/login"
+        || target.starts_with("/login?")
+        || target.starts_with("/login/")
+    {
         return Redirect::to("/login");
     }
     let encoded: String = target
@@ -413,14 +476,22 @@ async fn index_page(
 ) -> Response {
     let inner = state.inner.lock().await;
     match authenticate(&headers, &state.auth, &inner).await {
-        Some(p) if p.is_owner() => Html(render_board_html()).into_response(),
+        Some(p) if p.is_owner() => (
+            [("cache-control", "no-store")],
+            Html(render_board_html()),
+        )
+            .into_response(),
         _ => {
             let accept = headers
                 .get("accept")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if accept.contains("text/html") {
-                login_redirect_for(&uri).into_response()
+                (
+                    [("cache-control", "no-store")],
+                    login_redirect_for(&uri),
+                )
+                    .into_response()
             } else {
                 (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response()
             }
@@ -474,12 +545,7 @@ async fn login(
     let sid = hex::encode(sid_raw);
     inner.sessions.insert(sid.clone(), now_ts() + 7.0 * 86_400.0);
 
-    let is_https = state.auth.force_hsts
-        || headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("https"))
-            .unwrap_or(false);
+    let is_https = is_https_request(&headers, state.auth.force_hsts);
     let cookie = if is_https {
         format!("muse_session={sid}; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict; Secure")
     } else {
@@ -487,7 +553,7 @@ async fn login(
     };
     (
         StatusCode::OK,
-        [("set-cookie", cookie)],
+        [("set-cookie", cookie), ("cache-control", "no-store".into())],
         Json(json!({ "ok": true })),
     )
         .into_response()
@@ -501,12 +567,14 @@ async fn logout(headers: HeaderMap, State(state): State<AppState>) -> Response {
         let mut inner = state.inner.lock().await;
         inner.sessions.remove(&sid);
     }
+    let cookie = if is_https_request(&headers, state.auth.force_hsts) {
+        "muse_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+    } else {
+        "muse_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+    };
     (
         StatusCode::OK,
-        [(
-            "set-cookie",
-            "muse_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
-        )],
+        [("set-cookie", cookie)],
         Json(json!({ "ok": true })),
     )
         .into_response()
@@ -1051,8 +1119,75 @@ async fn register_worker(
             } else {
                 _card
             };
+
+            // 新成员首次上线（且尚未上报过额度、未派发过报到任务）自动派发一条一次性「首次报到 + 上报真实额度」任务
+            let mut onboarding_task_id: Option<String> = None;
+            let already_dispatched = final_card
+                .meta
+                .get("onboarding_dispatched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_quota = final_card.effective_remaining_percent(now_ts()).is_some()
+                || inner
+                    .store
+                    .list_accounts()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|a| a.bound_worker == body.worker && !a.reported_at.trim().is_empty());
+
+            if !already_dispatched
+                && !has_quota
+                && !body.worker.starts_with("verify-")
+                && !matches!(body.worker.as_str(), "owner" | "system")
+            {
+                let hub = state.auth.public_hub_url.trim_end_matches('/');
+                let w = &body.worker;
+                let prompt = format!(
+                    "欢迎上线！请完成新成员首次报到与真实额度上报（一次性初始化任务）：\n\
+                     1. 阅读本地 ~/.muse-hub/PROTOCOL.md（若不存在可拉取 {hub}/api/protocol.md），熟悉 60 秒 prescreen 唤醒、任务回传与 ACK 规范。\n\
+                     2. 调用 POST {hub}/api/chat 发送一条报到消息（to=\"owner\"），说明你已上线及负责能力。\n\
+                     3. 查询你当前账号的真实邮箱、套餐、本周已用/剩余百分比与重置时间，使用 ~/.muse-hub/token 主动调用 POST {hub}/api/accounts/quota 上报（必填 account_email 与 worker=\"{w}\"；所有字段按真实值填写，查不到的可选字段传 null，严禁照抄示例值）。\n\
+                     4. 完成后务必调用 POST {hub}/api/message（type=\"result\"，携带本任务的 task_id 与 claim_id，ok=true）回传完成结果，再对本地 spool 执行 ACK。"
+                );
+                let req = AddTaskRequest {
+                    title: format!("新成员首次报到与额度上报（{w}）"),
+                    prompt,
+                    context: "onboarding_checkin".into(),
+                    priority: 850,
+                    assigned_worker: w.clone(),
+                    idempotency_key: format!("onboarding-checkin:{w}"),
+                    created_by: "system".into(),
+                    ..Default::default()
+                };
+                if let Ok((t, _dedup)) = inner.queue.add_task(req) {
+                    onboarding_task_id = Some(t.id);
+                    if let Some(card) = inner.queue.workers.get_mut(w) {
+                        card.meta
+                            .insert("onboarding_dispatched".into(), json!(true));
+                    }
+                }
+            }
+
             let _ = inner.persist().await;
-            Json(json!({ "ok": true, "worker": final_card })).into_response()
+            let wake_worker_name = if onboarding_task_id.is_some() {
+                Some(body.worker.clone())
+            } else {
+                None
+            };
+            drop(inner);
+            if let Some(wn) = wake_worker_name {
+                let notifier = state.notifier.clone();
+                tokio::spawn(async move {
+                    notifier.wake_worker(&wn, "onboarding_checkin").await;
+                });
+            }
+            Json(json!({
+                "ok": true,
+                "worker": final_card,
+                "onboarding_task_id": onboarding_task_id,
+            }))
+            .into_response()
         }
         Err(e) => core_err_response(e),
     }
