@@ -1682,4 +1682,416 @@ mod tests {
         assert_eq!(onb_env["context"], "onboarding_checkin");
         assert_eq!(onb_env["priority"], 850);
     }
+
+    #[tokio::test]
+    async fn e2e_chat_cursor_no_replay_caps_preserve_and_security_boundaries() {
+        let app = build_router(test_state().await);
+        let owner_auth = format!("Bearer {}", "a".repeat(64));
+
+        // 1. 创建带能力标签的账户 muse-img（image, design）与 muse-other
+        let c1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/accounts")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"email": "img@example.com", "bound_worker": "muse-img"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let c1_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(c1.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        let acc1_id = c1_j["account"]["id"].as_str().unwrap().to_string();
+
+        // 给 muse-img 赋予能力上限 ["image", "design"]
+        let rot1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/accounts/{acc1_id}/token"))
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"capabilities": ["image", "design"]}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rot1_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(rot1.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        let img_auth = format!("Bearer {}", rot1_j["token"].as_str().unwrap());
+
+        // 2. muse-img 省略 capabilities 发心跳（先领走自动 onboarding 任务）并领取需 ["image"] 的任务
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers")
+                    .header("authorization", &img_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"worker": "muse-img"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // 消费掉自动派发的 onboarding_checkin 任务
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/claim")
+                    .header("authorization", &img_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"worker": "muse-img"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 派发一个需要 ["image"] 能力的任务，muse-img 省略 capabilities 仍能成功认领（验证 Bug #2/#3/#4 修复）
+        let t_img = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tasks")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "draw banner",
+                            "prompt": "make banner",
+                            "required_capabilities": ["image"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t_img.status(), StatusCode::CREATED);
+
+        let cl_img = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/claim")
+                    .header("authorization", &img_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"worker": "muse-img"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cl_img.status(), StatusCode::OK);
+        let cl_img_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cl_img.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cl_img_j["title"], "draw banner");
+
+        // 3. 收件箱游标 after 不得重复回放游标消息本身（验证 Bug #1 修复）
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/chat")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"to": "muse-img", "text": "第一条消息"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let in1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/chat/inbox?limit=20")
+                    .header("authorization", &img_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let in1_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(in1.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(in1_j["messages"].as_array().unwrap().len(), 1);
+        let cur = in1_j["scanned_after"].as_str().unwrap().to_string();
+
+        let in2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/chat/inbox?limit=20&after={cur}"))
+                    .header("authorization", &img_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let in2_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(in2.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(in2_j["messages"].as_array().unwrap().len(), 0);
+
+        // 4. 文件上传 XSS 净化（text/html -> application/octet-stream + nosniff）
+        let up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/files?name=evil.html&to=muse-img")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "text/html")
+                    .body(Body::from("<script>alert(1)</script>"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::CREATED);
+        let up_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(up.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        let fid = up_j["id"].as_str().unwrap();
+        let dl = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/files/{fid}"))
+                    .header("authorization", &img_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(
+            dl.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            dl.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // 5. 站点授权审批自动恢复 input_required 任务
+        let tid = cl_img_j["task_id"].as_str().unwrap();
+        let cid = cl_img_j["claim_id"].as_str().unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/message")
+                    .header("authorization", &img_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "type": "input_required",
+                            "task_id": tid,
+                            "worker": "muse-img",
+                            "claim_id": cid,
+                            "input_request": {"site": "api.partner.example", "reason": "need allow"}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth-requests")
+                    .header("authorization", &img_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"site": "api.partner.example", "task_id": tid}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let appr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth-requests/approve")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"site": "api.partner.example"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(appr.status(), StatusCode::OK);
+        let appr_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(appr.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert!(appr_j["resumed_task_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str() == Some(tid)));
+
+        // 6. 修改 owner token 必须校验 current_token
+        let bad_rot = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/settings/owner-token")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "current_token": "wrong_token",
+                            "new_token": "NewStrongOwnerToken_1234567890abcdef"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rot.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn e2e_real_tcp_server_and_muse_cli_binary_full_chain() {
+        // 查找已编译的 muse-cli 二进制（target/debug/muse-cli）
+        let cli_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent()?.parent().map(|d| d.join("muse-cli")))
+            .expect("resolve target/debug/muse-cli");
+        if !cli_bin.exists() {
+            // 若未预编译 muse-cli，直接跳过避免单独 cargo test -p muse-hub 误报
+            return;
+        }
+
+        let state = test_state().await;
+        let owner_auth = format!("Bearer {}", "a".repeat(64));
+        let app = build_router(state);
+
+        // 启动真实 TCP 监听服务器
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_url = format!("http://127.0.0.1:{}", addr.port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::new();
+        // 1. 创建账户获取永久令牌
+        let acc_res: serde_json::Value = http
+            .post(format!("{hub_url}/api/accounts"))
+            .header("Authorization", &owner_auth)
+            .json(&serde_json::json!({"email": "e2e@example.com", "bound_worker": "muse-e2e"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = acc_res["account"]["api_token"].as_str().unwrap().to_string();
+
+        let fake_home = tempfile::tempdir().unwrap();
+        let run_cli = |args: &[&str]| {
+            let cli_bin = cli_bin.clone();
+            let home = fake_home.path().to_path_buf();
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            async move {
+                tokio::process::Command::new(&cli_bin)
+                    .env("HOME", home)
+                    .args(&args)
+                    .output()
+                    .await
+                    .expect("spawn muse-cli")
+            }
+        };
+
+        // 2. muse-cli switch --token 入驻 + 校验 whoami + 同步 PROTOCOL.md
+        let sw = run_cli(&[
+            "switch",
+            "--hub",
+            &hub_url,
+            "--worker",
+            "muse-e2e",
+            "--token",
+            &tok,
+            "--allow-http",
+        ])
+        .await;
+        assert!(sw.status.success(), "switch stderr: {}", String::from_utf8_lossy(&sw.stderr));
+        assert!(fake_home.path().join(".muse-hub/token").exists());
+        assert!(fake_home.path().join(".muse-hub/config.json").exists());
+        assert!(fake_home.path().join(".muse-hub/PROTOCOL.md").exists());
+
+        // 3. muse-cli whoami（不传任何 hub/token 参数，纯读本地配置）
+        let who = run_cli(&["whoami", "--allow-http"]).await;
+        assert!(who.status.success(), "whoami stderr: {}", String::from_utf8_lossy(&who.stderr));
+        let who_j: serde_json::Value = serde_json::from_slice(&who.stdout).unwrap();
+        assert_eq!(who_j["worker"], "muse-e2e");
+
+        // 4. muse-cli poll --once（无参心跳 + 自动领到 onboarding_checkin 任务写入 spool）
+        let pl = run_cli(&["poll", "--once", "--allow-http"]).await;
+        assert!(pl.status.success(), "poll stderr: {}", String::from_utf8_lossy(&pl.stderr));
+
+        // 5. prescreen -> wake -> drain-owner -> ack-id -> prescreen -> silent
+        let pre1 = run_cli(&["poll", "--prescreen"]).await;
+        assert!(pre1.status.success());
+        let pre1_j: serde_json::Value = serde_json::from_slice(&pre1.stdout).unwrap();
+        assert_eq!(pre1_j["action"], "wake");
+
+        let dr = run_cli(&["poll", "--drain-owner", "muse-e2e"]).await;
+        assert!(dr.status.success());
+        let dr_j: serde_json::Value = serde_json::from_slice(&dr.stdout).unwrap();
+        let items = dr_j["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        let item_id = items[0]["id"].as_str().unwrap().to_string();
+        let lease_tok = items[0]["lease_token"].as_str().unwrap().to_string();
+
+        let ack = run_cli(&["poll", "--ack-id", &item_id, "--ack-lease-token", &lease_tok]).await;
+        assert!(ack.status.success());
+        let ack_j: serde_json::Value = serde_json::from_slice(&ack.stdout).unwrap();
+        assert_eq!(ack_j["ok"], true);
+
+        let pre2 = run_cli(&["poll", "--prescreen"]).await;
+        let pre2_j: serde_json::Value = serde_json::from_slice(&pre2.stdout).unwrap();
+        assert_eq!(pre2_j["action"], "silent");
+
+        // 6. muse-cli update --check
+        let upd = run_cli(&["update", "--check", "--allow-http"]).await;
+        assert!(upd.status.success(), "update stderr: {}", String::from_utf8_lossy(&upd.stderr));
+        let upd_j: serde_json::Value = serde_json::from_slice(&upd.stdout).unwrap();
+        assert_eq!(upd_j["ok"], true);
+        assert_eq!(upd_j["needs_update"], false);
+
+        srv.abort();
+    }
 }

@@ -1071,12 +1071,15 @@ async fn register_worker(
                 .into_response();
         }
         if let Some(allowed) = ceiling {
-            caps = Some(
-                caps.unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| allowed.contains(c))
-                    .collect(),
-            );
+            caps = match caps {
+                Some(req_caps) if !req_caps.is_empty() => Some(
+                    req_caps
+                        .into_iter()
+                        .filter(|c| allowed.contains(c))
+                        .collect(),
+                ),
+                _ => Some(allowed.clone()),
+            };
         }
         mc = Some(mc.unwrap_or(*ceiling_mc).min(*ceiling_mc));
     }
@@ -1354,12 +1357,15 @@ async fn claim_task(
                 .into_response();
         }
         if let Some(allowed) = ceiling {
-            caps = Some(
-                caps.unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| allowed.contains(c))
-                    .collect(),
-            );
+            caps = match caps {
+                Some(req_caps) if !req_caps.is_empty() => Some(
+                    req_caps
+                        .into_iter()
+                        .filter(|c| allowed.contains(c))
+                        .collect(),
+                ),
+                _ => Some(allowed.clone()),
+            };
         }
     }
 
@@ -3023,14 +3029,20 @@ async fn list_chat_inbox(
         .into_iter()
         .filter(|m| {
             if let Some((ats, ref aid)) = after_cur {
-                m.ts > ats || ((m.ts - ats).abs() < 1e-6 && m.id.as_str() > aid.as_str())
+                if m.id == *aid {
+                    return false;
+                }
+                m.ts > ats + 1e-6 || ((m.ts - ats).abs() <= 1e-6 && m.id.as_str() > aid.as_str())
             } else {
                 true
             }
         })
         .filter(|m| {
             if let Some((bts, ref bid)) = before_cur {
-                m.ts < bts || ((m.ts - bts).abs() < 1e-6 && m.id.as_str() < bid.as_str())
+                if m.id == *bid {
+                    return false;
+                }
+                m.ts < bts - 1e-6 || ((m.ts - bts).abs() <= 1e-6 && m.id.as_str() < bid.as_str())
             } else {
                 true
             }

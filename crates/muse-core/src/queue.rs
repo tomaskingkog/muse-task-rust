@@ -393,7 +393,10 @@ impl TaskQueue {
 
         card.last_seen = now;
         if let Some(caps) = capabilities {
-            card.capabilities = normalize_string_list(caps);
+            let norm = normalize_string_list(caps);
+            if !norm.is_empty() || card.capabilities.is_empty() {
+                card.capabilities = norm;
+            }
         }
         if let Some(t) = tools {
             card.tools = normalize_string_list(t);
@@ -1735,5 +1738,130 @@ mod tests {
             None,
         );
         assert!(matches!(err, Err(CoreError::ResultRejected(_))));
+    }
+
+    #[test]
+    fn watchdog_stale_running_owner_wake_overdue_and_terminal_cleanup() {
+        let mut q = TaskQueue::default();
+        let now = now_ts();
+
+        // 1. park_stale_running: 运行超 1800s 且未声明 executing_task -> 挂起 input_required
+        let (t1, _) = q
+            .add_task(AddTaskRequest {
+                title: "long-running".into(),
+                prompt: "work".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = q.claim_next("muse-1", None).unwrap().unwrap();
+        q.tasks.get_mut(&t1.id).unwrap().heartbeat_at = now - 2000.0;
+        let parked = q.park_stale_running(now);
+        assert_eq!(parked, vec![t1.id.clone()]);
+        assert_eq!(q.tasks[&t1.id].status, TaskStatus::InputRequired);
+
+        // 2. alert_old_input_required: 停留超 1800s 仅告警一次
+        q.tasks.get_mut(&t1.id).unwrap().updated_at = now - 2000.0;
+        let a1 = q.alert_old_input_required(now);
+        assert_eq!(a1.len(), 1);
+        let a2 = q.alert_old_input_required(now + 60.0);
+        assert_eq!(a2.len(), 0);
+
+        // 3. requeue_owner_wake: 未领超 180s 重派 3 次，第 4 次失败
+        let (tw, _) = q
+            .add_task(AddTaskRequest {
+                title: "wake".into(),
+                prompt: "hi".into(),
+                context: "owner_chat_wake:m1".into(),
+                priority: 950,
+                assigned_worker: "muse-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        for expected_retry in 1..=3 {
+            q.tasks.get_mut(&tw.id).unwrap().updated_at = now - 200.0;
+            let (rq, fl) = q.requeue_owner_wake(now);
+            assert_eq!(rq.len(), 1);
+            assert!(fl.is_empty());
+            assert_eq!(q.tasks[&tw.id].retries, expected_retry);
+        }
+        q.tasks.get_mut(&tw.id).unwrap().updated_at = now - 200.0;
+        let (rq4, fl4) = q.requeue_owner_wake(now);
+        assert!(rq4.is_empty());
+        assert_eq!(fl4.len(), 1);
+        assert_eq!(q.tasks[&tw.id].status, TaskStatus::Failed);
+
+        // 4. cleanup_old_terminal: 超出保留数自动清理，但保留被活跃任务依赖的终态任务
+        let (dep_done, _) = q
+            .add_task(AddTaskRequest {
+                title: "dep".into(),
+                prompt: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let dep_env = q.claim_next("muse-1", None).unwrap().unwrap();
+        q.complete_task(&dep_done.id, "muse-1", Some(&dep_env.claim_id), true, Some(json!("ok")), None, vec![], None, None).unwrap();
+        let (_child, _) = q
+            .add_task(AddTaskRequest {
+                title: "child".into(),
+                prompt: "p".into(),
+                depends_on: vec![dep_done.id.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        let removed = q.cleanup_old_terminal(0);
+        assert_eq!(removed, 1); // tw (Failed) 被清理，dep_done 因被 child 依赖必须保留
+        assert!(q.tasks.contains_key(&dep_done.id));
+    }
+
+    #[test]
+    fn offline_redispatch_and_empty_caps_preserve_existing() {
+        let mut q = TaskQueue::default();
+        let now = now_ts();
+        q.register_worker(
+            "muse-img",
+            Some(vec!["image".into(), "design".into()]),
+            None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        // 传入空 caps 不得清空已有能力标签
+        let card = q
+            .register_worker("muse-img", Some(vec![]), None, None, None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(card.capabilities, vec!["image".to_string(), "design".to_string()]);
+
+        // 模拟 muse-img 离线超 300s
+        q.workers.get_mut("muse-img").unwrap().last_seen = now - 500.0;
+
+        // 普通定向任务（创建时间 > 300s）应回公共池且只剥离 worker:muse-img
+        let (t_norm, _) = q
+            .add_task(AddTaskRequest {
+                title: "normal".into(),
+                prompt: "p".into(),
+                assigned_worker: "muse-img".into(),
+                required_capabilities: vec!["image".into(), "worker:muse-img".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        q.tasks.get_mut(&t_norm.id).unwrap().created_at = now - 400.0;
+
+        // owner_chat_wake 与高优任务不得被离线改派
+        let (t_wake, _) = q
+            .add_task(AddTaskRequest {
+                title: "wake".into(),
+                prompt: "p".into(),
+                context: "owner_chat_wake:1".into(),
+                priority: 950,
+                assigned_worker: "muse-img".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        q.tasks.get_mut(&t_wake.id).unwrap().created_at = now - 400.0;
+
+        let rep = q.redispatch_offline_designated(now);
+        assert_eq!(rep.redispatched.len(), 1);
+        assert_eq!(rep.redispatched[0].0, t_norm.id);
+        assert!(q.tasks[&t_norm.id].assigned_worker.is_empty());
+        assert_eq!(q.tasks[&t_norm.id].required_capabilities, vec!["image".to_string()]);
+        assert_eq!(q.tasks[&t_wake.id].assigned_worker, "muse-img");
     }
 }

@@ -200,8 +200,14 @@ fn resolve_conn(hub: String, worker: String, token: String) -> anyhow::Result<(S
     let token = if !token.is_empty() {
         token
     } else {
-        load_local_token().context("missing token")?
+        load_local_token().context("missing token (run `muse-cli switch` first)")?
     };
+    if hub.is_empty() {
+        bail!("missing --hub (and ~/.muse-hub/config.json not found; run `muse-cli switch` first)");
+    }
+    if worker.is_empty() {
+        bail!("missing --worker (and ~/.muse-hub/config.json not found; run `muse-cli switch` first)");
+    }
     Ok((hub, worker, token))
 }
 
@@ -384,15 +390,18 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                // 1. 心跳注册刷新 last_seen 与当前版本号
+                // 1. 心跳注册刷新 last_seen 与当前版本号（未指定 --caps 时不覆盖服务端已有能力标签）
+                let mut hb_body = json!({
+                    "worker": worker,
+                    "version": VERSION,
+                });
+                if !cap_list.is_empty() {
+                    hb_body["capabilities"] = json!(cap_list);
+                }
                 let _ = client
                     .post(format!("{hub}/api/workers"))
                     .header("Authorization", format!("Bearer {token}"))
-                    .json(&json!({
-                        "worker": worker,
-                        "capabilities": cap_list,
-                        "version": VERSION,
-                    }))
+                    .json(&hb_body)
                     .send()
                     .await;
 
@@ -457,11 +466,15 @@ async fn main() -> anyhow::Result<()> {
                 }
 
                 // 3. 循环领完待领取任务写入 spool（永不阻塞执行；网络抖动/中枢重启容错重试不退出）
+                let mut claim_body = json!({"worker": worker});
+                if !cap_list.is_empty() {
+                    claim_body["capabilities"] = json!(cap_list);
+                }
                 for _ in 0..32 {
                     let res = match client
                         .post(format!("{hub}/api/claim"))
                         .header("Authorization", format!("Bearer {token}"))
-                        .json(&json!({"worker": worker, "capabilities": cap_list}))
+                        .json(&claim_body)
                         .send()
                         .await
                     {
@@ -576,11 +589,15 @@ async fn main() -> anyhow::Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
 
+            let mut claim_body = json!({"worker": worker});
+            if !cap_list.is_empty() {
+                claim_body["capabilities"] = json!(cap_list);
+            }
             loop {
                 let res = match client
                     .post(format!("{hub}/api/claim"))
                     .header("Authorization", format!("Bearer {token}"))
-                    .json(&json!({"worker": worker, "capabilities": cap_list}))
+                    .json(&claim_body)
                     .send()
                     .await
                 {
