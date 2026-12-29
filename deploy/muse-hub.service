@@ -1,0 +1,22 @@
+[Unit]
+Description=Muse Task Rust (Hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+Group=muse
+WorkingDirectory=/var/lib/muse-hub
+EnvironmentFile=/etc/muse-hub/muse-hub.env
+ExecStart=/usr/local/bin/muse-hub
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/muse-hub
+
+[Install]
+WantedBy=multi-user.target

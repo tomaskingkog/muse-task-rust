@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: muse-hub-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: muse
+      POSTGRES_DB: muse_hub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in deploy/.env}
+    volumes:
+      # 数据文件外置到宿主机容器外目录，方便直接备份与迁移
+      - ${PGDATA_DIR:-./pgdata}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U muse -d muse_hub"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  muse-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: muse-hub-rust
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=9529
+      - DATABASE_URL=postgres://muse:${POSTGRES_PASSWORD}@postgres:5432/muse_hub
+      - DB_PATH=/data/coordinator.db
+      - PUBLIC_HUB_URL=${PUBLIC_HUB_URL:-https://hub.example.com}
+      - CLI_DOWNLOAD_DIR=/usr/local/share/muse-hub/downloads
+    ports:
+      # 仅绑定本机回环，对外请配合 Caddy / Nginx HTTPS 反向代理
+      - "127.0.0.1:9529:9529"
+    volumes:
+      - ${DATA_DIR:-./data}:/data
+    healthcheck:
+      test: ["CMD-SHELL", "muse-cli whoami --hub http://127.0.0.1:9529 --token \"$COORDINATOR_OWNER_TOKEN\" --allow-http >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
