@@ -22,4 +22,5 @@ deploy/pgdata/
 data/
 deploy/data/
 docs/DEPLOY-LOG.md
+docs/MUSE-PROTOCOL.md
 .DS_Store

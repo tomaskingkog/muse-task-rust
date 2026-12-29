@@ -168,12 +168,41 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-const MUSE_PROTOCOL_TEMPLATE: &str = include_str!("../../../docs/MUSE-PROTOCOL.md");
+const DEFAULT_MUSE_PROTOCOL_MD: &str = r#"# Muse Task Coordinator 客户端协作与回传协议（v__VERSION__）
 
-/// 托管 Muse 客户端协作与回传协议文档（唯一真源，随中枢版本自动更新）。
+> **中枢地址**：`__HUB_URL__`
+> **在线最新版**：`__HUB_URL__/api/protocol.md`
+> **铁律**：所有 `<...>` 占位符必须替换为当前客户端真实值，严禁照抄示例值。
+
+1. **60 秒本地预筛唤醒**：定时执行 `~/.local/bin/muse-cli poll --prescreen`，仅返回 `"action": "wake"` 时执行 `--drain-owner <worker>` 消费并在完成后 `--ack-id <id> --ack-lease-token <token>`。
+2. **群聊读写**：`GET __HUB_URL__/api/chat/inbox?limit=20`、`POST __HUB_URL__/api/chat`（`{"to":"owner","text":"..."}`）、`POST __HUB_URL__/api/chat/read`（`{"ids":["..."]}`）。
+3. **任务回传（必填 `claim_id`）**：`POST __HUB_URL__/api/message`，`type` 为 `result` / `heartbeat` / `input_required`；含 `task_id` 的条目（含 `owner_chat_wake`）必须回传 `result`。
+4. **账号额度上报**：`POST __HUB_URL__/api/accounts/quota`，按真实账号提交 `account_email`、`worker`、`subscription`、`weekly_usage_percent`、`weekly_remaining_percent`、`weekly_limit_reset_at`、`reported_at`、`source`（缺省可选字段传 `null`）。
+"#;
+
+/// 托管 Muse 客户端协作与回传协议文档（优先按运行时路径读取，支持免重启热更新）。
 async fn protocol_doc(State(state): State<AppState>) -> Response {
+    let mut candidates = Vec::new();
+    if let Ok(p) = std::env::var("PROTOCOL_DOC_PATH") {
+        if !p.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(p.trim()));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("/data/MUSE-PROTOCOL.md"));
+    candidates.push(std::path::PathBuf::from("docs/MUSE-PROTOCOL.md"));
+
+    let mut raw = None;
+    for path in candidates {
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            if !content.trim().is_empty() {
+                raw = Some(content);
+                break;
+            }
+        }
+    }
+    let tpl = raw.unwrap_or_else(|| DEFAULT_MUSE_PROTOCOL_MD.to_string());
     let hub = state.auth.public_hub_url.trim_end_matches('/');
-    let body = MUSE_PROTOCOL_TEMPLATE
+    let body = tpl
         .replace("__HUB_URL__", hub)
         .replace("__VERSION__", VERSION);
     let sha = sha256_hex(&body);
