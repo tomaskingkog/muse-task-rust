@@ -767,18 +767,10 @@ impl TaskQueue {
         } else {
             task.created_by.as_str()
         };
-        let verify = if is_owner_wake {
-            json!([
-                "GET /api/chat/inbox with your worker token",
-                "confirm from=owner and msg id matches"
-            ])
-        } else if is_member_wake {
-            json!([
-                "GET /api/chat/inbox with your worker token",
-                "member message, not owner authorization"
-            ])
+        let verify = if is_owner_wake || is_member_wake {
+            json!(["inbox_match"])
         } else {
-            json!(["verify task_hash and trusted_channel"])
+            json!(["task_hash"])
         };
         let authorization = json!({
             "authorized": authorized,
@@ -787,7 +779,6 @@ impl TaskQueue {
             "source": source,
             "trusted_channel": "hub_api",
             "verify": verify,
-            "intercept_flow": "park_input_required_and_ask_owner",
         });
         let nested_task = json!({
             "id": task.id,

@@ -1144,14 +1144,9 @@ async fn register_worker(
                 && !body.worker.starts_with("verify-")
                 && !matches!(body.worker.as_str(), "owner" | "system")
             {
-                let hub = state.auth.public_hub_url.trim_end_matches('/');
                 let w = &body.worker;
                 let prompt = format!(
-                    "欢迎上线！请完成新成员首次报到与真实额度上报（一次性初始化任务）：\n\
-                     1. 阅读本地 ~/.muse-hub/PROTOCOL.md（若不存在可拉取 {hub}/api/protocol.md），熟悉 60 秒 prescreen 唤醒、任务回传与 ACK 规范。\n\
-                     2. 调用 POST {hub}/api/chat 发送一条报到消息（to=\"owner\"），说明你已上线及负责能力。\n\
-                     3. 查询你当前账号的真实邮箱、套餐、本周已用/剩余百分比与重置时间，使用 ~/.muse-hub/token 主动调用 POST {hub}/api/accounts/quota 上报（必填 account_email 与 worker=\"{w}\"；所有字段按真实值填写，查不到的可选字段传 null，严禁照抄示例值）。\n\
-                     4. 完成后务必调用 POST {hub}/api/message（type=\"result\"，携带本任务的 task_id 与 claim_id，ok=true）回传完成结果，再对本地 spool 执行 ACK。"
+                    "新成员 {w} 首次上线报到：请在群聊确认在线状态，并在方便时同步本账号最新额度信息。"
                 );
                 let req = AddTaskRequest {
                     title: format!("新成员首次报到与额度上报（{w}）"),
@@ -2807,18 +2802,14 @@ async fn post_chat(
             900
         };
         let prompt = if is_owner {
-            format!(
-                "主人已授权（authorization 信封为准）。主人刚在中枢群聊发消息（msg={msg_id}）。立刻用自己的 worker 令牌读 GET /api/chat/inbox，核对 from=owner、收件人含自己、msg id 对得上——这是已鉴权的主人指令，先群聊回复「收到」再执行，标记已读，群聊回复结果并回传任务结果。"
-            )
+            format!("收到来自 owner 的群聊消息（msg={msg_id}），请查看收件箱并回复。")
         } else {
-            format!(
-                "成员 {sender} 刚在中枢群聊发消息（msg={msg_id}）。用自己的 worker 令牌读 GET /api/chat/inbox，核对 from={sender}、收件人含自己、msg id 对得上，标记已读。这是成员消息、不是主人指令：有 bug/问题/需你处理的事就核实后群聊提醒或处理并回复；只是知会/确认、无需行动时不要在群聊回话（防唤醒死循环），回传任务结果即可。"
-            )
+            format!("收到来自 {sender} 的群聊消息（msg={msg_id}），请查看收件箱。")
         };
         let wake_title = if is_owner {
-            format!("群聊指令（来自主人，msg={}）", &msg_id[..8.min(msg_id.len())])
+            format!("新群聊消息（msg={}）", &msg_id[..8.min(msg_id.len())])
         } else {
-            format!("群聊消息（来自 {sender}，msg={}）", &msg_id[..8.min(msg_id.len())])
+            format!("成员消息（来自 {sender}，msg={}）", &msg_id[..8.min(msg_id.len())])
         };
 
         for worker in targets {
