@@ -83,6 +83,8 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_account),
         )
         .route("/api/accounts/{id}/quota", post(report_account_quota_by_id))
+        .route("/api/accounts/{id}/token", post(rotate_account_token))
+        .route("/api/accounts/{id}/enroll", get(get_account_enroll))
         // 入驻、预授权、配对码与配置下发
         .route("/api/enroll", post(enroll_redeem_code))
         .route("/api/enroll/codes", post(enroll_create_code))
@@ -521,7 +523,7 @@ async fn whoami(headers: HeaderMap, State(state): State<AppState>) -> Response {
         "ok": true,
         "role": p.role_str(),
         "worker": p.worker_name(),
-        "token_expires": Value::Null,
+        "token_expires": p.token_expires(),
         "version": VERSION,
     }))
     .into_response()
@@ -990,6 +992,7 @@ async fn register_worker(
         name,
         capabilities: ceiling,
         max_concurrency: ceiling_mc,
+        ..
     } = &p
     {
         if *name != body.worker {
@@ -1512,6 +1515,34 @@ async fn resolve_cli_download_info(download_dir: &str) -> (String, Option<String
     ("muse-cli-linux-x86_64".to_string(), None)
 }
 
+fn generate_account_token() -> (String, String) {
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let token = hex::encode(raw);
+    let hash = sha256_hex(&token);
+    (token, hash)
+}
+
+fn build_token_rust_command(
+    hub: &str,
+    bin_name: &str,
+    sha256: Option<&str>,
+    worker: &str,
+    token: &str,
+) -> String {
+    let hub = hub.trim_end_matches('/');
+    let dl = format!("mkdir -p ~/.local/bin && curl -fsSL {hub}/downloads/{bin_name} -o ~/.local/bin/muse-cli");
+    let verify = match sha256 {
+        Some(sha) if !sha.is_empty() => {
+            format!(" && echo \"{sha}  $HOME/.local/bin/muse-cli\" | sha256sum -c -")
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{dl}{verify} && chmod +x ~/.local/bin/muse-cli && ~/.local/bin/muse-cli switch --hub {hub} --worker {worker} --token {token}"
+    )
+}
+
 fn build_verified_rust_command(
     hub: &str,
     bin_name: &str,
@@ -1764,6 +1795,8 @@ async fn enroll_switch_package(
 struct ClusterMemberSpec {
     worker: String,
     #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
     role_label: String,
     #[serde(default)]
     capabilities: Vec<String>,
@@ -1818,6 +1851,7 @@ async fn enroll_cluster(
     let inner = state.inner.lock().await;
 
     let (bin_name, bin_sha256) = resolve_cli_download_info(&state.auth.cli_download_dir).await;
+    let all_accounts = inner.store.list_accounts().await.unwrap_or_default();
     let mut provisioned = Vec::new();
     for m in &body.members {
         let w = m.worker.trim();
@@ -1828,6 +1862,74 @@ async fn enroll_cluster(
             )
                 .into_response();
         }
+        let caps_csv = m.capabilities.join(",");
+        let poll_cmd = if caps_csv.is_empty() {
+            format!("~/.local/bin/muse-cli poll --hub {hub} --worker {w}")
+        } else {
+            format!("~/.local/bin/muse-cli poll --hub {hub} --worker {w} --caps {caps_csv}")
+        };
+
+        // 优先匹配显式指定的 account_id，或已绑定同一 bound_worker 的 Muse 账户长期令牌
+        let matched_acc = if let Some(ref aid) = m.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            all_accounts.iter().find(|a| a.id == *aid || a.code_name == *aid).cloned()
+        } else {
+            all_accounts.iter().find(|a| a.bound_worker == w).cloned()
+        };
+
+        if let Some(mut acc) = matched_acc {
+            let mut changed = false;
+            if acc.api_token.is_empty() || acc.token_hash.is_empty() {
+                let (tok, hash) = generate_account_token();
+                acc.api_token = tok;
+                acc.token_hash = hash;
+                acc.token_expires_at = None;
+                acc.token_updated_at = Some(now_ts());
+                changed = true;
+            }
+            if acc.bound_worker != w {
+                acc.bound_worker = w.to_string();
+                changed = true;
+            }
+            if !m.capabilities.is_empty() && acc.capabilities != m.capabilities {
+                acc.capabilities = m.capabilities.clone();
+                changed = true;
+            }
+            if acc.max_concurrency != m.max_concurrency {
+                acc.max_concurrency = m.max_concurrency;
+                changed = true;
+            }
+            if changed {
+                acc.updated_at = now_ts();
+                let _ = inner.store.update_account(&acc).await;
+            }
+            let rust_cmd = build_token_rust_command(
+                &hub,
+                &bin_name,
+                bin_sha256.as_deref(),
+                w,
+                &acc.api_token,
+            );
+            provisioned.push(json!({
+                "worker": w,
+                "account_id": acc.id,
+                "account_code": acc.code_name,
+                "account_email": acc.email,
+                "auth_mode": "account_token",
+                "permanent": acc.token_expires_at.is_none(),
+                "token_expires_at": acc.token_expires_at,
+                "role_label": m.role_label,
+                "capabilities": m.capabilities,
+                "capabilities_csv": caps_csv,
+                "max_concurrency": acc.max_concurrency,
+                "binary_name": bin_name,
+                "binary_sha256": bin_sha256,
+                "download_url": format!("{hub}/downloads/{bin_name}"),
+                "rust_command": rust_cmd,
+                "poll_command": poll_cmd,
+            }));
+            continue;
+        }
+
         let caps = if m.capabilities.is_empty() {
             None
         } else {
@@ -1838,7 +1940,6 @@ async fn enroll_cluster(
             .create_preauth(w, caps.clone(), m.max_concurrency, ttl_sec).await
         {
             Ok((entry, claim_code)) => {
-                let caps_csv = m.capabilities.join(",");
                 let rust_cmd = build_verified_rust_command(
                     &hub,
                     &bin_name,
@@ -1846,13 +1947,9 @@ async fn enroll_cluster(
                     w,
                     &claim_code,
                 );
-                let poll_cmd = if caps_csv.is_empty() {
-                    format!("~/.local/bin/muse-cli poll --hub {hub} --worker {w}")
-                } else {
-                    format!("~/.local/bin/muse-cli poll --hub {hub} --worker {w} --caps {caps_csv}")
-                };
                 provisioned.push(json!({
                     "worker": w,
+                    "auth_mode": "preauth_claim_code",
                     "role_label": m.role_label,
                     "capabilities": m.capabilities,
                     "capabilities_csv": caps_csv,
@@ -2491,6 +2588,18 @@ async fn post_chat(
         if let Ok(enrolled) = inner.store.list_enrolled_workers().await {
             for w in enrolled {
                 registered_set.insert(w.worker);
+            }
+        }
+        if let Ok(accounts) = inner.store.list_accounts().await {
+            for acc in accounts {
+                if acc.status != "disabled" && !acc.token_hash.is_empty() {
+                    let wname = if !acc.bound_worker.trim().is_empty() {
+                        acc.bound_worker.trim().to_string()
+                    } else {
+                        acc.code_name.to_lowercase()
+                    };
+                    registered_set.insert(wname);
+                }
             }
         }
         if let Some(ref static_tokens) = state.auth.worker_tokens {
@@ -5022,6 +5131,7 @@ async fn create_account(
         }
     };
 
+    let (api_token, token_hash) = generate_account_token();
     let mut acc = MuseAccount {
         id: hex::encode(id_raw),
         code_name,
@@ -5054,6 +5164,12 @@ async fn create_account(
         status,
         last_synced_at: None,
         extra,
+        api_token,
+        token_hash,
+        token_expires_at: None,
+        token_updated_at: Some(now),
+        capabilities: Vec::new(),
+        max_concurrency: 10,
         created_at: now,
         updated_at: now,
     };
@@ -5273,6 +5389,7 @@ async fn batch_create_accounts(
 
         let mut id_raw = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut id_raw);
+        let (api_token, token_hash) = generate_account_token();
         let mut acc = MuseAccount {
             id: hex::encode(id_raw),
             code_name,
@@ -5305,6 +5422,12 @@ async fn batch_create_accounts(
             status: "active".into(),
             last_synced_at: None,
             extra: json!({}),
+            api_token,
+            token_hash,
+            token_expires_at: None,
+            token_updated_at: Some(now),
+            capabilities: Vec::new(),
+            max_concurrency: 10,
             created_at: now,
             updated_at: now,
         };
@@ -5790,4 +5913,168 @@ async fn report_account_quota_by_id(
     Json(body): Json<ReportAccountQuotaBody>,
 ) -> Response {
     apply_quota_report(headers, state, Some(id), body).await
+}
+
+#[derive(Deserialize, Default)]
+struct RotateAccountTokenBody {
+    /// 令牌有效期（天）；省略、null 或 <= 0 表示永久有效（默认永久）。
+    ttl_days: Option<f64>,
+    bound_worker: Option<String>,
+    capabilities: Option<Vec<String>>,
+    max_concurrency: Option<u32>,
+}
+
+/// 为指定 Muse 账户生成/更换绑定长期令牌（默认永久有效，旧令牌立即失效）。
+async fn rotate_account_token(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    body: Option<Json<RotateAccountTokenBody>>,
+) -> Response {
+    if let Err((code, msg)) = check_origin(&headers) {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
+    let p = match require_auth(&headers, &state).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !p.is_owner() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "owner token required"}))).into_response();
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let mut inner = state.inner.lock().await;
+    let Ok(Some(mut acc)) = inner.store.get_account(&id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "account not found"}))).into_response();
+    };
+
+    let now = now_ts();
+    let (raw_token, hash) = generate_account_token();
+    acc.api_token = raw_token.clone();
+    acc.token_hash = hash;
+    acc.token_expires_at = match req.ttl_days {
+        Some(days) if days > 0.0 => Some(now + days * 86_400.0),
+        _ => None, // 默认永久有效
+    };
+    acc.token_updated_at = Some(now);
+    if let Some(bw) = req.bound_worker {
+        let bw = bw.trim().to_string();
+        if !bw.is_empty() {
+            acc.bound_worker = bw;
+        }
+    }
+    if let Some(caps) = req.capabilities {
+        acc.capabilities = caps
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(mc) = req.max_concurrency {
+        acc.max_concurrency = mc.clamp(1, 32);
+    }
+    acc.updated_at = now;
+
+    if let Err(e) = inner.store.update_account(&acc).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    let worker = if !acc.bound_worker.trim().is_empty() {
+        acc.bound_worker.trim().to_string()
+    } else {
+        acc.code_name.to_lowercase()
+    };
+    inner.queue.record_event(
+        "account_token_rotated",
+        "",
+        &worker,
+        json!({"account_id": acc.id, "permanent": acc.token_expires_at.is_none()}),
+    );
+    let _ = inner.persist().await;
+    drop(inner);
+
+    let hub = state.auth.public_hub_url.trim_end_matches('/');
+    let (bin_name, bin_sha256) = resolve_cli_download_info(&state.auth.cli_download_dir).await;
+    let rust_cmd = build_token_rust_command(hub, &bin_name, bin_sha256.as_deref(), &worker, &raw_token);
+    let caps_csv = acc.capabilities.join(",");
+    let poll_cmd = if caps_csv.is_empty() {
+        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker}")
+    } else {
+        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv}")
+    };
+
+    Json(json!({
+        "ok": true,
+        "account": acc,
+        "worker": worker,
+        "token": raw_token,
+        "token_expires_at": acc.token_expires_at,
+        "permanent": acc.token_expires_at.is_none(),
+        "binary_name": bin_name,
+        "binary_sha256": bin_sha256,
+        "rust_command": rust_cmd,
+        "poll_command": poll_cmd,
+    }))
+    .into_response()
+}
+
+/// 读取指定 Muse 账户的绑定令牌并生成免过期的一键入驻命令（若尚未生成令牌则自动初始化永久令牌）。
+async fn get_account_enroll(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    let p = match require_auth(&headers, &state).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !p.is_owner() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "owner token required"}))).into_response();
+    }
+    let inner = state.inner.lock().await;
+    let Ok(Some(mut acc)) = inner.store.get_account(&id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "account not found"}))).into_response();
+    };
+    if acc.api_token.is_empty() || acc.token_hash.is_empty() {
+        let now = now_ts();
+        let (raw_token, hash) = generate_account_token();
+        acc.api_token = raw_token;
+        acc.token_hash = hash;
+        acc.token_expires_at = None;
+        acc.token_updated_at = Some(now);
+        acc.updated_at = now;
+        let _ = inner.store.update_account(&acc).await;
+    }
+    drop(inner);
+
+    let worker = if !acc.bound_worker.trim().is_empty() {
+        acc.bound_worker.trim().to_string()
+    } else {
+        acc.code_name.to_lowercase()
+    };
+    let hub = state.auth.public_hub_url.trim_end_matches('/');
+    let (bin_name, bin_sha256) = resolve_cli_download_info(&state.auth.cli_download_dir).await;
+    let rust_cmd = build_token_rust_command(hub, &bin_name, bin_sha256.as_deref(), &worker, &acc.api_token);
+    let caps_csv = acc.capabilities.join(",");
+    let poll_cmd = if caps_csv.is_empty() {
+        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker}")
+    } else {
+        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv}")
+    };
+
+    Json(json!({
+        "ok": true,
+        "account": acc,
+        "worker": worker,
+        "token": acc.api_token,
+        "token_expires_at": acc.token_expires_at,
+        "permanent": acc.token_expires_at.is_none(),
+        "binary_name": bin_name,
+        "binary_sha256": bin_sha256,
+        "rust_command": rust_cmd,
+        "poll_command": poll_cmd,
+    }))
+    .into_response()
 }

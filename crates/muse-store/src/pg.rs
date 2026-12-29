@@ -1338,6 +1338,26 @@ impl PgStore {
         Ok(res.rows_affected() > 0)
     }
 
+    /// 按长期令牌哈希查找未过期且未禁用的 Muse 账户。
+    pub async fn lookup_account_by_token(&self, raw_token: &str) -> StoreResult<Option<MuseAccount>> {
+        let hash = sha256_hex(raw_token);
+        let now = now_ts();
+        for acc in self.list_accounts().await? {
+            if acc.status == "disabled" || acc.token_hash.is_empty() {
+                continue;
+            }
+            if muse_core::constant_time_eq(&acc.token_hash, &hash) {
+                if let Some(exp) = acc.token_expires_at {
+                    if now >= exp {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(acc));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn update_account_quota(
         &self,
         identifier: &str,

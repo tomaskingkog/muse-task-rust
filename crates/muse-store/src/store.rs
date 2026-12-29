@@ -297,8 +297,24 @@ pub struct MuseAccount {
     pub last_synced_at: Option<f64>,
     #[serde(default)]
     pub extra: Value,
+    #[serde(default)]
+    pub api_token: String,
+    #[serde(default)]
+    pub token_hash: String,
+    #[serde(default)]
+    pub token_expires_at: Option<f64>,
+    #[serde(default)]
+    pub token_updated_at: Option<f64>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_account_concurrency")]
+    pub max_concurrency: u32,
     pub created_at: f64,
     pub updated_at: f64,
+}
+
+fn default_account_concurrency() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1699,6 +1715,26 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    /// 按长期令牌哈希查找未过期且未禁用的 Muse 账户。
+    pub fn lookup_account_by_token(&self, raw_token: &str) -> StoreResult<Option<MuseAccount>> {
+        let hash = sha256_hex(raw_token);
+        let now = now_ts();
+        for acc in self.list_accounts()? {
+            if acc.status == "disabled" || acc.token_hash.is_empty() {
+                continue;
+            }
+            if muse_core::constant_time_eq(&acc.token_hash, &hash) {
+                if let Some(exp) = acc.token_expires_at {
+                    if now >= exp {
+                        return Ok(None);
+                    }
+                }
+                return Ok(Some(acc));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn update_account_quota(
         &self,
         identifier: &str,
@@ -1817,6 +1853,12 @@ mod tests {
             status: "active".into(),
             last_synced_at: None,
             extra: json!({}),
+            api_token: String::new(),
+            token_hash: String::new(),
+            token_expires_at: None,
+            token_updated_at: None,
+            capabilities: Vec::new(),
+            max_concurrency: 10,
             created_at: now,
             updated_at: now,
         };

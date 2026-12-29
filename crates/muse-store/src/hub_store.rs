@@ -432,6 +432,13 @@ impl HubStore {
         }
     }
 
+    pub async fn lookup_account_by_token(&self, raw_token: &str) -> StoreResult<Option<MuseAccount>> {
+        match self {
+            Self::Sqlite(s) => Self::lock_sqlite(s)?.lookup_account_by_token(raw_token),
+            Self::Postgres(p) => p.lookup_account_by_token(raw_token).await,
+        }
+    }
+
     pub async fn update_account_quota(
         &self,
         identifier: &str,

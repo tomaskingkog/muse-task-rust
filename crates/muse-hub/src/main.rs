@@ -1348,4 +1348,161 @@ mod tests {
         .unwrap();
         assert_eq!(unarch_j["count"], 1);
     }
+
+    #[tokio::test]
+    async fn account_long_lived_token_rotation_and_enroll_flow() {
+        let app = build_router(test_state().await);
+        let owner_auth = format!("Bearer {}", "a".repeat(64));
+
+        // 1. 创建 Muse 账户，默认自动生成永久有效长期令牌
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/accounts")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "email": "perm@example.com",
+                            "bound_worker": "muse-perm"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let c_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(create.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        let acc_id = c_j["account"]["id"].as_str().unwrap().to_string();
+        let tok1 = c_j["account"]["api_token"].as_str().unwrap().to_string();
+        assert_eq!(tok1.len(), 64);
+        assert!(c_j["account"]["token_expires_at"].is_null());
+
+        // 2. 直接使用该账户永久令牌调用 /api/whoami 鉴权成功
+        let who1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/whoami")
+                    .header("authorization", format!("Bearer {tok1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(who1.status(), StatusCode::OK);
+        let who1_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(who1.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(who1_j["worker"], "muse-perm");
+        assert!(who1_j["token_expires"].is_null());
+
+        // 3. GET /api/accounts/{id}/enroll 返回使用 --token 的免过期入驻命令
+        let enr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/accounts/{acc_id}/enroll"))
+                    .header("authorization", &owner_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enr.status(), StatusCode::OK);
+        let enr_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(enr.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(enr_j["permanent"], true);
+        assert!(enr_j["rust_command"].as_str().unwrap().contains(&format!("--token {tok1}")));
+
+        // 4. 后台换令牌并设置 30 天有效期 -> 旧令牌立刻 401，新令牌 200 且返回到期时间
+        let rot = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/accounts/{acc_id}/token"))
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"ttl_days": 30}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot.status(), StatusCode::OK);
+        let rot_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(rot.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        let tok2 = rot_j["token"].as_str().unwrap().to_string();
+        assert_ne!(tok1, tok2);
+        assert_eq!(rot_j["permanent"], false);
+
+        let old_who = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/whoami")
+                    .header("authorization", format!("Bearer {tok1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_who.status(), StatusCode::UNAUTHORIZED);
+
+        let new_who = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/whoami")
+                    .header("authorization", format!("Bearer {tok2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_who.status(), StatusCode::OK);
+        let new_who_j: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(new_who.into_body(), 1024 * 64).await.unwrap(),
+        )
+        .unwrap();
+        assert!(new_who_j["token_expires"].as_f64().is_some());
+
+        // 5. 集群入驻自动复用匹配 bound_worker 的账户令牌
+        let clu = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/enroll/cluster")
+                    .header("authorization", &owner_auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "members": [{"worker": "muse-perm", "role_label": "老大", "capabilities": ["ops"]}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clu.status(), StatusCode::OK);
+        let clu_j: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(clu.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(clu_j["members"][0]["auth_mode"], "account_token");
+        assert!(clu_j["members"][0]["rust_command"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--token {tok2}")));
+    }
 }

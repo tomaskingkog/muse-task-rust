@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 一键入驻或切换中枢
+    /// 一键入驻或切换中枢（支持账户长期令牌 --token 或临时领取码 --claim-code）
     Switch {
         #[arg(long)]
         hub: String,
@@ -37,6 +37,9 @@ enum Commands {
         worker: String,
         #[arg(long, default_value = "")]
         claim_code: String,
+        /// 直接传入 Muse 账户绑定的长期令牌（写入 ~/.muse-hub/token 600 权限）
+        #[arg(long, default_value = "")]
+        token: String,
         #[arg(long, default_value_t = false)]
         allow_http: bool,
     },
@@ -237,6 +240,7 @@ async fn main() -> anyhow::Result<()> {
             hub,
             worker,
             claim_code,
+            token: direct_token,
             allow_http,
         } => {
             let hub = hub.trim_end_matches('/').to_string();
@@ -247,7 +251,11 @@ async fn main() -> anyhow::Result<()> {
                 bail!("hub /health failed with {}", health.status());
             }
 
-            let token = if !claim_code.is_empty() {
+            let token = if !direct_token.trim().is_empty() {
+                let tok = direct_token.trim().to_string();
+                save_private_file(&muse_home().join("token"), &tok)?;
+                tok
+            } else if !claim_code.is_empty() {
                 let res = client
                     .post(format!("{hub}/api/enroll/claim"))
                     .json(&json!({"worker": worker, "claim_code": claim_code}))
@@ -264,7 +272,7 @@ async fn main() -> anyhow::Result<()> {
                 save_private_file(&muse_home().join("token"), &tok)?;
                 tok
             } else {
-                load_local_token().context("no local token found; pass --claim-code to enroll")?
+                load_local_token().context("no local token found; pass --token or --claim-code to enroll")?
             };
 
             let cfg = LocalConfig {

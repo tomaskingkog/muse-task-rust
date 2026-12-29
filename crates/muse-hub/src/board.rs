@@ -987,12 +987,18 @@ const BOARD_HTML: &str = r#"<!doctype html>
     </div>
 
     <div class="section-box" style="max-width:960px">
-      <h3>单个成员预授权入驻</h3>
-      <p class="meta" style="margin:0 0 12px">单独为某位新 Muse 开启 30 分钟一次性领取窗口，令牌自动落本机 600 权限文件。</p>
+      <h3>单个成员入驻（优先调用 Muse 账户长期令牌 · 默认永久有效）</h3>
+      <p class="meta" style="margin:0 0 12px">选择已有 Muse 账户可直接复用其永久/自定义时效令牌入驻，无 30 分钟过期限制；也支持在「Muse 账户」页随时换令牌。</p>
+      <div class="field" style="margin-bottom:10px;max-width:520px">
+        <label for="eAccountId">选择 Muse 账户（调用账户绑定令牌）</label>
+        <select id="eAccountId" onchange="onEnrollAccountChange()">
+          <option value="">-- 不绑定账户（使用临时 30 分钟预授权码） --</option>
+        </select>
+      </div>
       <div class="form-row-3" style="margin-bottom:10px">
         <div class="field">
-          <label for="eWorker">新成员名 *</label>
-          <input id="eWorker" placeholder="如 muse-6">
+          <label for="eWorker">成员名 *</label>
+          <input id="eWorker" placeholder="如 muse-main">
         </div>
         <div class="field">
           <label for="eCaps">能力上限</label>
@@ -1013,6 +1019,7 @@ const BOARD_HTML: &str = r#"<!doctype html>
       <div class="row" style="margin-bottom:14px">
         <button type="button" class="btn btn-primary" onclick="genPreauth()">生成入驻命令</button>
         <button type="button" class="btn" onclick="copyEnroll()">复制命令</button>
+        <button type="button" class="btn" onclick="copySingleMusePrompt()">复制 Muse 提示词</button>
       </div>
       <pre class="cmd" id="enrollOut">填写新成员名并点击「生成入驻命令」...</pre>
     </div>
@@ -1347,6 +1354,20 @@ function renderWorkers(){
     wList.innerHTML = (STATE.workers||[]).map(w=>`<option value="${esc(w.name)}"></option>`).join('');
   }
   const list = STATE.workers || [];
+  const eAccSel = document.getElementById('eAccountId');
+  if(eAccSel){
+    const prev = eAccSel.value;
+    eAccSel.innerHTML = `<option value="">-- 不绑定账户（使用临时 30 分钟预授权码） --</option>` +
+      (ACCOUNTS || []).map(a => {
+        const expTxt = !a.token_hash ? '自动生成永久令牌'
+          : (!a.token_expires_at ? '永久有效'
+            : (a.token_expires_at * 1000 < Date.now() ? '已过期(需换令牌)' : `至 ${new Date(a.token_expires_at*1000).toLocaleDateString()}`));
+        const w = a.bound_worker || a.code_name.toLowerCase();
+        return `<option value="${esc(a.id)}">${esc(a.code_name)} · ${esc(a.email)} (${esc(w)} · ${expTxt})</option>`;
+      }).join('');
+    if(prev) eAccSel.value = prev;
+  }
+
   if(!list.length){
     document.getElementById('workerBody').innerHTML =
       `<tr><td colspan="8"><div class="empty"><strong>暂无已注册成员</strong>前往「一键入驻」生成命令发给新 Muse 即可上线。</div></td></tr>`;
@@ -1452,6 +1473,20 @@ function renderAccounts(){
 
   const body = document.getElementById('accountBody');
   if(!body) return;
+  const eAccSel = document.getElementById('eAccountId');
+  if(eAccSel){
+    const prev = eAccSel.value;
+    eAccSel.innerHTML = `<option value="">-- 不绑定账户（使用临时 30 分钟预授权码） --</option>` +
+      (ACCOUNTS || []).map(a => {
+        const expTxt = !a.token_hash ? '自动生成永久令牌'
+          : (!a.token_expires_at ? '永久有效'
+            : (a.token_expires_at * 1000 < Date.now() ? '已过期(需换令牌)' : `至 ${new Date(a.token_expires_at*1000).toLocaleDateString()}`));
+        const w = a.bound_worker || a.code_name.toLowerCase();
+        return `<option value="${esc(a.id)}">${esc(a.code_name)} · ${esc(a.email)} (${esc(w)} · ${expTxt})</option>`;
+      }).join('');
+    if(prev) eAccSel.value = prev;
+  }
+
   if(!list.length){
     body.innerHTML = `<tr><td colspan="7"><div class="empty"><strong>暂无 Muse 账户记录</strong>点击右上角「批量添加账户」或「+ 新增账户」快速开户。</div></td></tr>`;
     return;
@@ -1507,9 +1542,14 @@ function renderAccounts(){
         ${extraLine ? `<div class="meta num" style="margin-top:3px;color:var(--text-2)">${extraLine}</div>` : ''}
         <div class="meta num" style="margin-top:2px">${resetTxt}${resetTxt && syncMeta ? ' · ' : ''}${esc(syncMeta)}</div>
       </td>
-      <td>${renderAccStatus(a.status)}</td>
+      <td>
+        ${renderAccStatus(a.status)}
+        <div class="meta" style="margin-top:4px">${!a.token_hash ? '令牌未生成' : (!a.token_expires_at ? '🔑 永久令牌' : (a.token_expires_at*1000 < Date.now() ? '⚠️ 令牌已过期' : `🔑 有效期至 ${new Date(a.token_expires_at*1000).toLocaleDateString()}`))}</div>
+      </td>
       <td>
         <div class="row-actions">
+          <button type="button" class="btn btn-sm" onclick="copyAccountEnrollCmd('${esc(a.id)}','${esc(a.code_name)}')">入驻命令</button>
+          <button type="button" class="btn btn-sm" onclick="rotateAccountTokenPrompt('${esc(a.id)}','${esc(a.code_name)}','${esc(a.bound_worker||'')}')">换令牌</button>
           <button type="button" class="btn btn-sm" onclick="openAccForm('${esc(a.id)}')">编辑</button>
           <button type="button" class="btn btn-sm" onclick="openAccSync('${esc(a.id)}')">更新额度</button>
           <button type="button" class="btn btn-sm btn-danger-ghost" onclick="deleteAccount('${esc(a.id)}','${esc(a.code_name)}')">删除</button>
@@ -1796,31 +1836,108 @@ function getConfiguredHubUrl(){
   return v || STATE.public_hub_url || window.location.origin;
 }
 
+let LAST_SINGLE_ENROLL = null;
+
+function onEnrollAccountChange(){
+  const id = document.getElementById('eAccountId')?.value || '';
+  if(!id) return;
+  const a = (ACCOUNTS || []).find(x => x.id === id);
+  if(!a) return;
+  document.getElementById('eWorker').value = a.bound_worker || a.code_name.toLowerCase();
+  if(a.capabilities && a.capabilities.length) document.getElementById('eCaps').value = a.capabilities.join(',');
+  if(a.max_concurrency) document.getElementById('eMc').value = a.max_concurrency;
+}
+
+async function rotateAccountTokenPrompt(id, codeName, curWorker){
+  const raw = prompt(`为账户「${codeName}」更换绑定令牌（旧令牌将立即失效）。\n请输入有效期天数（留空或填 0 表示永久有效）：`, '0');
+  if(raw === null) return;
+  const days = Number(raw.trim());
+  const payload = { ttl_days: (!raw.trim() || isNaN(days) || days <= 0) ? null : days };
+  if(curWorker) payload.bound_worker = curWorker;
+  const res = await api(`/api/accounts/${encodeURIComponent(id)}/token`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  if(!res.ok){ toast(res.error || '更换令牌失败'); return; }
+  const modeTxt = res.permanent ? '永久有效' : `${days} 天有效`;
+  toast(`已为 ${codeName} 更换令牌（${modeTxt}），旧令牌已失效`);
+  refreshAll();
+}
+
+async function copyAccountEnrollCmd(id, codeName){
+  const res = await api(`/api/accounts/${encodeURIComponent(id)}/enroll`);
+  if(!res.ok){ toast(res.error || '获取入驻命令失败'); return; }
+  const txt = `# [${codeName}] 使用账户绑定长期令牌入驻（${res.permanent ? '永久有效' : '限时有效'}）：\n${res.rust_command}\n\n# 启动常驻轮询：\n${res.poll_command}`;
+  await copyText(txt);
+  toast(`已复制 ${codeName} 的长期令牌入驻命令`);
+}
+
 async function genPreauth(){
+  const accId = document.getElementById('eAccountId')?.value || '';
   const worker = document.getElementById('eWorker').value.trim();
   const caps = document.getElementById('eCaps').value.split(',').map(s=>s.trim()).filter(Boolean);
   const mc = Number(document.getElementById('eMc').value) || 10;
+  const hub = getConfiguredHubUrl();
+  const capsArg = caps.length ? ` --caps ${caps.join(',')}` : '';
+
+  if(accId){
+    const res = await api(`/api/accounts/${encodeURIComponent(accId)}/enroll`);
+    if(!res.ok){ toast(res.error || '读取账户令牌失败'); return; }
+    const effWorker = worker || res.worker;
+    const binName = res.binary_name || 'muse-cli-linux-x86_64';
+    const shaLine = res.binary_sha256 ? ` && echo "${res.binary_sha256}  $HOME/.local/bin/muse-cli" | sha256sum -c -` : '';
+    const installCmd = `mkdir -p ~/.local/bin && curl -fsSL ${hub}/downloads/${binName} -o ~/.local/bin/muse-cli${shaLine} && chmod +x ~/.local/bin/muse-cli && ~/.local/bin/muse-cli switch --hub ${hub} --worker ${effWorker} --token ${res.token}`;
+    const pollCmd = `~/.local/bin/muse-cli poll --hub ${hub} --worker ${effWorker}${capsArg}`;
+    LAST_SINGLE_ENROLL = {
+      worker: effWorker,
+      role_label: (res.account && res.account.code_name) || effWorker,
+      capabilities: caps,
+      max_concurrency: mc,
+      binary_sha256: res.binary_sha256,
+      rust_command: installCmd,
+      poll_command: pollCmd,
+    };
+    const ttlNote = res.permanent ? '永久有效' : `有效期至 ${new Date(res.token_expires_at*1000).toLocaleString()}`;
+    document.getElementById('enrollOut').textContent =
+      `# 1. 使用 Muse 账户长期令牌入驻（${ttlNote}，无 curl | sh）：\n${installCmd}\n\n# 2. 启动常驻轮询（零 LLM token，支持新版本自动更新）：\n${pollCmd}`;
+    toast(`已调用账户长期令牌生成入驻命令（${ttlNote}）`);
+    return;
+  }
+
   if(!worker){ toast('请填写新成员名'); return; }
   const res = await api('/api/enroll/preauthorize', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({worker, capabilities: caps.length?caps:null, max_concurrency: mc})
   });
-  const hub = getConfiguredHubUrl();
-  const capsArg = caps.length ? ` --caps ${caps.join(',')}` : '';
   const binName = res.binary_name || 'muse-cli-linux-x86_64';
   const shaLine = res.binary_sha256
     ? ` && echo "${res.binary_sha256}  $HOME/.local/bin/muse-cli" | sha256sum -c -`
     : '';
   const installCmd = res.rust_command ||
     `mkdir -p ~/.local/bin && curl -fsSL ${hub}/downloads/${binName} -o ~/.local/bin/muse-cli${shaLine} && chmod +x ~/.local/bin/muse-cli && ~/.local/bin/muse-cli switch --hub ${hub} --worker ${worker} --claim-code ${res.claim_code}`;
+  const pollCmd = `~/.local/bin/muse-cli poll --hub ${hub} --worker ${worker}${capsArg}`;
+  LAST_SINGLE_ENROLL = {
+    worker,
+    role_label: worker,
+    capabilities: caps,
+    max_concurrency: mc,
+    binary_sha256: res.binary_sha256,
+    rust_command: installCmd,
+    poll_command: pollCmd,
+  };
   document.getElementById('enrollOut').textContent =
-    `# 1. 直下 muse-cli 并核对 SHA-256 后完成入驻（无 curl | sh）：\n${installCmd}\n\n# 2. 启动常驻轮询（零 LLM token，支持新版本自动更新）：\n~/.local/bin/muse-cli poll --hub ${hub} --worker ${worker}${capsArg}`;
+    `# 1. 直下 muse-cli 并核对 SHA-256 后完成入驻（无 curl | sh）：\n${installCmd}\n\n# 2. 启动常驻轮询（零 LLM token，支持新版本自动更新）：\n${pollCmd}`;
   toast('已生成带 SHA-256 校验的一键入驻命令');
+}
+
+async function copySingleMusePrompt(){
+  if(!LAST_SINGLE_ENROLL){ toast('请先点击「生成入驻命令」'); return; }
+  await copyMusePrompt(LAST_SINGLE_ENROLL);
 }
 
 async function copyEnroll(){
   const text = document.getElementById('enrollOut').textContent || '';
-  if(!text.includes('--claim-code')){ toast('请先生成入驻命令'); return; }
+  if(!text.includes('--claim-code') && !text.includes('--token')){ toast('请先生成入驻命令'); return; }
   await navigator.clipboard.writeText(text).catch(()=>{});
   toast('已复制到剪贴板');
 }
@@ -2003,6 +2120,20 @@ function renderLocks(list){
 }
 
 function renderEvents(list){
+  const eAccSel = document.getElementById('eAccountId');
+  if(eAccSel){
+    const prev = eAccSel.value;
+    eAccSel.innerHTML = `<option value="">-- 不绑定账户（使用临时 30 分钟预授权码） --</option>` +
+      (ACCOUNTS || []).map(a => {
+        const expTxt = !a.token_hash ? '自动生成永久令牌'
+          : (!a.token_expires_at ? '永久有效'
+            : (a.token_expires_at * 1000 < Date.now() ? '已过期(需换令牌)' : `至 ${new Date(a.token_expires_at*1000).toLocaleDateString()}`));
+        const w = a.bound_worker || a.code_name.toLowerCase();
+        return `<option value="${esc(a.id)}">${esc(a.code_name)} · ${esc(a.email)} (${esc(w)} · ${expTxt})</option>`;
+      }).join('');
+    if(prev) eAccSel.value = prev;
+  }
+
   if(!list.length){
     document.getElementById('eventBody').innerHTML =
       `<tr><td colspan="6"><div class="empty"><strong>暂无事件日志</strong>派发或执行任务后将在此实时记录 Trace。</div></td></tr>`;

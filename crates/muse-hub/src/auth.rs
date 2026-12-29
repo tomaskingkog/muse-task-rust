@@ -5,7 +5,7 @@ use muse_core::{constant_time_eq, now_ts, sha256_hex};
 
 use crate::state::{AuthConfig, InnerState};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Principal {
     Owner,
     SharedCollaborator,
@@ -13,6 +13,7 @@ pub enum Principal {
         name: String,
         capabilities: Option<Vec<String>>,
         max_concurrency: u32,
+        token_expires: Option<f64>,
     },
     AnonDev,
 }
@@ -25,6 +26,13 @@ impl Principal {
     pub fn worker_name(&self) -> Option<&str> {
         match self {
             Principal::Worker { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn token_expires(&self) -> Option<f64> {
+        match self {
+            Principal::Worker { token_expires, .. } => *token_expires,
             _ => None,
         }
     }
@@ -117,6 +125,7 @@ pub async fn authenticate(
                         name: name.clone(),
                         capabilities: spec.capabilities.clone(),
                         max_concurrency: spec.max_concurrency,
+                        token_expires: None,
                     });
                 }
             }
@@ -127,6 +136,26 @@ pub async fn authenticate(
                 name: ew.worker,
                 capabilities: ew.capabilities,
                 max_concurrency: ew.max_concurrency,
+                token_expires: None,
+            });
+        }
+        // Muse 账户绑定的长期令牌（支持永久有效或定时失效）
+        if let Ok(Some(acc)) = inner.store.lookup_account_by_token(&tok).await {
+            let wname = if !acc.bound_worker.trim().is_empty() {
+                acc.bound_worker.trim().to_string()
+            } else {
+                acc.code_name.to_lowercase()
+            };
+            let caps = if acc.capabilities.is_empty() {
+                None
+            } else {
+                Some(acc.capabilities)
+            };
+            return Some(Principal::Worker {
+                name: wname,
+                capabilities: caps,
+                max_concurrency: acc.max_concurrency.max(1),
+                token_expires: acc.token_expires_at,
             });
         }
         // 旧共享令牌（仅在未配置独立身份 map 时有效）
