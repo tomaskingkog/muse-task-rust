@@ -456,18 +456,31 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                // 3. 循环领完待领取任务写入 spool（永不阻塞执行；领到主人唤醒立即退出以便极速响应）
+                // 3. 循环领完待领取任务写入 spool（永不阻塞执行；网络抖动/中枢重启容错重试不退出）
                 for _ in 0..32 {
-                    let res = client
+                    let res = match client
                         .post(format!("{hub}/api/claim"))
                         .header("Authorization", format!("Bearer {token}"))
                         .json(&json!({"worker": worker, "capabilities": cap_list}))
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("[muse-cli] claim request failed (will retry): {e}");
+                            break;
+                        }
+                    };
                     if res.status().as_u16() != 200 {
                         break;
                     }
-                    let env: Value = res.json().await?;
+                    let env: Value = match res.json().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("[muse-cli] claim json parse failed (will retry): {e}");
+                            break;
+                        }
+                    };
                     let tid = env["task_id"]
                         .as_str()
                         .or_else(|| env["task"]["id"].as_str())
@@ -564,15 +577,36 @@ async fn main() -> anyhow::Result<()> {
                 .collect();
 
             loop {
-                let res = client
+                let res = match client
                     .post(format!("{hub}/api/claim"))
                     .header("Authorization", format!("Bearer {token}"))
                     .json(&json!({"worker": worker, "capabilities": cap_list}))
                     .send()
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[muse-cli] worker claim failed (will retry): {e}");
+                        if once {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(interval.max(1))).await;
+                        continue;
+                    }
+                };
 
                 if res.status().as_u16() == 200 {
-                    let env: Value = res.json().await?;
+                    let env: Value = match res.json().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("[muse-cli] worker claim json parse failed: {e}");
+                            if once {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(interval.max(1))).await;
+                            continue;
+                        }
+                    };
                     let task_id = env["task_id"].as_str().unwrap_or("").to_string();
                     let claim_id = env["claim_id"].as_str().unwrap_or("").to_string();
 

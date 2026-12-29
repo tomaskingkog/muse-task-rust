@@ -193,22 +193,46 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 </main>
 <script>
 if(localStorage.getItem('muse_theme')==='dark') document.documentElement.setAttribute('data-theme','dark');
+function safeNextUrl(){
+  const raw = (new URLSearchParams(location.search).get('next') || '/').trim();
+  if(!raw.startsWith('/') || raw.startsWith('//')) return '/';
+  if(raw === '/login' || raw.startsWith('/login?') || raw.startsWith('/login/')) return '/';
+  return raw;
+}
 document.getElementById('f').addEventListener('submit', async (e) => {
   e.preventDefault();
   const err = document.getElementById('err');
+  const btn = e.target.querySelector('button[type="submit"]');
   err.textContent = '';
   const token = document.getElementById('tok').value.trim();
   if(!token){ err.textContent = '请输入主人令牌'; return; }
-  const res = await fetch('/login', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({token})
-  });
-  if (res.ok) {
-    const next = new URLSearchParams(location.search).get('next') || '/';
-    location.href = (next.startsWith('/') && !next.starts_with('//')) ? next : '/';
+  if(btn) btn.disabled = true;
+  try {
+    const res = await fetch('/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token})
+    });
+    if (res.ok) {
+      const check = await fetch('/api/whoami', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (check.ok) {
+        location.replace(safeNextUrl());
+        return;
+      }
+      err.textContent = '登录凭证已签发但浏览器未保存会话 Cookie（请检查是否禁用 Cookie 或 HTTPS/反代配置）';
+      return;
+    }
+    const j = await res.json().catch(() => ({}));
+    err.textContent = j.error || '令牌无效，请核对后重试';
+  } catch (_) {
+    err.textContent = '网络请求失败，请检查服务是否正常运行';
+  } finally {
+    if(btn) btn.disabled = false;
   }
-  else { const j = await res.json().catch(() => ({})); err.textContent = j.error || '令牌无效，请核对后重试'; }
 });
 </script>
 </body>
@@ -1887,7 +1911,7 @@ async function genPreauth(){
     const binName = res.binary_name || 'muse-cli-linux-x86_64';
     const shaLine = res.binary_sha256 ? ` && echo "${res.binary_sha256}  $HOME/.local/bin/muse-cli" | sha256sum -c -` : '';
     const installCmd = `mkdir -p ~/.local/bin && curl -fsSL ${hub}/downloads/${binName} -o ~/.local/bin/muse-cli${shaLine} && chmod +x ~/.local/bin/muse-cli && ~/.local/bin/muse-cli switch --hub ${hub} --worker ${effWorker} --token ${res.token}`;
-    const pollCmd = `~/.local/bin/muse-cli poll --hub ${hub} --worker ${effWorker}${capsArg}`;
+    const pollCmd = `nohup ~/.local/bin/muse-cli poll --hub ${hub} --worker ${effWorker}${capsArg} >/tmp/muse-poll-${effWorker}.log 2>&1 </dev/null &`;
     LAST_SINGLE_ENROLL = {
       worker: effWorker,
       role_label: (res.account && res.account.code_name) || effWorker,
@@ -1915,7 +1939,7 @@ async function genPreauth(){
     : '';
   const installCmd = res.rust_command ||
     `mkdir -p ~/.local/bin && curl -fsSL ${hub}/downloads/${binName} -o ~/.local/bin/muse-cli${shaLine} && chmod +x ~/.local/bin/muse-cli && ~/.local/bin/muse-cli switch --hub ${hub} --worker ${worker} --claim-code ${res.claim_code}`;
-  const pollCmd = `~/.local/bin/muse-cli poll --hub ${hub} --worker ${worker}${capsArg}`;
+  const pollCmd = `nohup ~/.local/bin/muse-cli poll --hub ${hub} --worker ${worker}${capsArg} >/tmp/muse-poll-${worker}.log 2>&1 </dev/null &`;
   LAST_SINGLE_ENROLL = {
     worker,
     role_label: worker,

@@ -6135,9 +6135,9 @@ async fn rotate_account_token(
     let rust_cmd = build_token_rust_command(hub, &bin_name, bin_sha256.as_deref(), &worker, &raw_token);
     let caps_csv = acc.capabilities.join(",");
     let poll_cmd = if caps_csv.is_empty() {
-        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker}")
+        format!("nohup ~/.local/bin/muse-cli poll --hub {hub} --worker {worker} >/tmp/muse-poll-{worker}.log 2>&1 </dev/null &")
     } else {
-        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv}")
+        format!("nohup ~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv} >/tmp/muse-poll-{worker}.log 2>&1 </dev/null &")
     };
 
     Json(json!({
@@ -6194,9 +6194,9 @@ async fn get_account_enroll(
     let rust_cmd = build_token_rust_command(hub, &bin_name, bin_sha256.as_deref(), &worker, &acc.api_token);
     let caps_csv = acc.capabilities.join(",");
     let poll_cmd = if caps_csv.is_empty() {
-        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker}")
+        format!("nohup ~/.local/bin/muse-cli poll --hub {hub} --worker {worker} >/tmp/muse-poll-{worker}.log 2>&1 </dev/null &")
     } else {
-        format!("~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv}")
+        format!("nohup ~/.local/bin/muse-cli poll --hub {hub} --worker {worker} --caps {caps_csv} >/tmp/muse-poll-{worker}.log 2>&1 </dev/null &")
     };
 
     Json(json!({
