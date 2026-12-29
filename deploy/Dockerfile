@@ -11,6 +11,7 @@ COPY crates/muse-hub/Cargo.toml crates/muse-hub/
 COPY crates/muse-cli/Cargo.toml crates/muse-cli/
 
 COPY crates ./crates
+COPY docs ./docs
 RUN cargo build --release --bin muse-hub --bin muse-cli
 
 # 运行时精简镜像（含 CA 证书用于 HTTPS 出站通知）

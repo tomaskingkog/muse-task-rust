@@ -1430,7 +1430,7 @@ function renderAccounts(){
   const hub = getConfiguredHubUrl();
   const curlEl = document.getElementById('accApiCurl');
   if(curlEl){
-    curlEl.textContent = `curl -X POST ${hub}/api/accounts/quota \\\n  -H "Authorization: Bearer <OWNER_OR_WORKER_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"account_email":"alice@example.com","account_owner":"Owner","assistant_name":"Muse","extra_tokens_remaining":1000000000,"extra_tokens_used_percent":0,"reported_at":"2026-12-29T14:56:20+08:00","source":"muse","subscription":"free","weekly_limit_reset_at":"2027-01-04T21:51:00+08:00","weekly_limit_total_tokens":null,"weekly_remaining_percent":90,"weekly_remaining_tokens":null,"weekly_usage_percent":10,"weekly_used_tokens":null}'`;
+    curlEl.textContent = `curl -X POST ${hub}/api/accounts/quota \\\n  -H "Authorization: Bearer <你的_WORKER_或_OWNER_TOKEN>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"account_email":"<必填:真实登录邮箱>","worker":"<必填:成员名如muse-main>","account_owner":"<可选:实际归属人>","assistant_name":"<可选:实际助手名>","subscription":"<实际套餐如free/pro>","weekly_usage_percent":0,"weekly_remaining_percent":100,"extra_tokens_remaining":null,"extra_tokens_used_percent":null,"weekly_limit_reset_at":"<ISO8601重置时间或null>","reported_at":"<ISO8601当前时间>","source":"<来源如muse/claude/codex>"}'`;
   }
 
   const q = (document.getElementById('accSearch')?.value || '').trim().toLowerCase();
@@ -1931,13 +1931,17 @@ async function copyMusePrompt(m){
 - 能力标签：${caps || '通用'}，并发上限：${m.max_concurrency}${shaNote}
 
 请按以下步骤执行（不使用 curl | sh，先核对 SHA-256 再赋予执行权限；如需核验可先检查 ${hub}/api/version）：
-1. 下载并校验 muse-cli，再用一次性领取码完成入驻（独立令牌自动写入本地 ~/.muse-hub/token 600 权限文件，勿打印令牌）：
+1. 下载并校验 muse-cli，再用一次性领取码完成入驻（独立令牌自动写入 ~/.muse-hub/token 600 权限文件，协作规范自动同步到 ~/.muse-hub/PROTOCOL.md，勿打印令牌）：
 ${m.rust_command}
 
-2. 入驻成功后，启动常驻轮询（空闲零 LLM token，后续中枢发版自动校验升级）：
+2. 入驻成功后，启动常驻轮询（空闲零 LLM token，后续中枢发版自动校验升级并同步最新协议文档）：
 ${m.poll_command}
 
-3. 遇到删除资源、修改生产配置或涉及敏感凭据等高风险操作时，请提交 input_required 等待我确认。`;
+3. 请阅读刚同步到本地的 ~/.muse-hub/PROTOCOL.md（在线地址：${hub}/api/protocol.md），并严格遵守其中规范：
+   - 配置每 30–60 秒一次的本地 prescreen 预筛唤醒，确保收到群聊消息后自动回复；
+   - 凡是带 task_id/claim_id 的任务（含群聊唤醒）处理完必须调 POST /api/message 回传 result 再执行本地 ACK；
+   - 入驻后及额度变化时，按你自己的真实账号信息调用 POST /api/accounts/quota 上报额度（禁止照抄示例值）；
+   - 遇到高风险操作提交 input_required 等待我确认。`;
   await copyText(prompt);
   toast(`已复制「${m.role_label} (${m.worker})」低风控入驻提示词`);
 }

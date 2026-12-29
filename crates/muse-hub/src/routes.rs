@@ -30,9 +30,10 @@ use crate::state::AppState;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        // 存活、版本、登录、自托管安装脚本/二进制下载与看板页面
+        // 存活、版本、协议规范文档、登录、自托管安装脚本/二进制下载与看板页面
         .route("/health", get(health).head(health))
         .route("/api/version", get(get_version))
+        .route("/api/protocol.md", get(protocol_doc))
         .route("/install.sh", get(install_script))
         .route("/downloads/{name}", get(download_cli_binary))
         .route("/", get(index_page))
@@ -165,6 +166,27 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "db_engine": db_engine,
         "version": VERSION,
     }))
+}
+
+const MUSE_PROTOCOL_TEMPLATE: &str = include_str!("../../../docs/MUSE-PROTOCOL.md");
+
+/// 托管 Muse 客户端协作与回传协议文档（唯一真源，随中枢版本自动更新）。
+async fn protocol_doc(State(state): State<AppState>) -> Response {
+    let hub = state.auth.public_hub_url.trim_end_matches('/');
+    let body = MUSE_PROTOCOL_TEMPLATE
+        .replace("__HUB_URL__", hub)
+        .replace("__VERSION__", VERSION);
+    let sha = sha256_hex(&body);
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/markdown; charset=utf-8".to_string()),
+            ("x-muse-version", VERSION.to_string()),
+            ("x-sha256", sha),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// 自托管一键安装脚本（全部走本中枢域名下载纯 Rust `muse-cli` 二进制）。

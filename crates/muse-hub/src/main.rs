@@ -1021,6 +1021,25 @@ mod tests {
             .unwrap();
         assert_eq!(w["outdated"], true);
         assert_eq!(w["latest_version"], "0.9.0");
+
+        // 4. GET /api/protocol.md 返回带当前版本号与中枢地址的协议规范文档
+        let doc = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/protocol.md").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(doc.status(), StatusCode::OK);
+        assert_eq!(
+            doc.headers().get("x-muse-version").and_then(|v| v.to_str().ok()),
+            Some(muse_core::VERSION)
+        );
+        let doc_text = String::from_utf8(
+            axum::body::to_bytes(doc.into_body(), 1024 * 128).await.unwrap().to_vec(),
+        )
+        .unwrap();
+        assert!(doc_text.contains("/api/message"));
+        assert!(doc_text.contains("/api/accounts/quota"));
+        assert!(doc_text.contains(muse_core::VERSION));
     }
 
     #[tokio::test]

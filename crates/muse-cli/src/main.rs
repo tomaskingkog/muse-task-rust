@@ -285,6 +285,9 @@ async fn main() -> anyhow::Result<()> {
             if !who.status().is_success() {
                 bail!("whoami verification failed: {}", who.status());
             }
+            if let Ok(path) = sync_protocol_doc(&client, &hub).await {
+                println!("protocol doc synced: {}", path.display());
+            }
             println!("switched successfully: worker={worker} hub={hub}");
         }
 
@@ -709,6 +712,9 @@ async fn check_and_self_update(
     let needs_update = force || is_newer_version(&target, VERSION);
 
     if check_only || !needs_update || (explicit_target.is_empty() && !force && !auto_update) {
+        if !check_only && !muse_home().join("PROTOCOL.md").exists() {
+            let _ = sync_protocol_doc(client, hub).await;
+        }
         return Ok(json!({
             "ok": true,
             "updated": false,
@@ -795,6 +801,8 @@ async fn check_and_self_update(
         format!("replace {}", cur_exe.display())
     })?;
 
+    let protocol_synced = sync_protocol_doc(client, hub).await.is_ok();
+
     Ok(json!({
         "ok": true,
         "updated": true,
@@ -802,8 +810,23 @@ async fn check_and_self_update(
         "old_version": VERSION,
         "new_version": new_ver_hdr,
         "target_version": target,
+        "protocol_synced": protocol_synced,
         "path": cur_exe.display().to_string(),
     }))
+}
+
+async fn sync_protocol_doc(client: &reqwest::Client, hub: &str) -> anyhow::Result<PathBuf> {
+    let url = format!("{}/api/protocol.md", hub.trim_end_matches('/'));
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        bail!("GET /api/protocol.md failed with HTTP {}", resp.status());
+    }
+    let text = resp.text().await?;
+    let home = muse_home();
+    fs::create_dir_all(&home)?;
+    let dest = home.join("PROTOCOL.md");
+    fs::write(&dest, text)?;
+    Ok(dest)
 }
 
 fn reexec_self() {
