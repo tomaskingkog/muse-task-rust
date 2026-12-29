@@ -2092,6 +2092,16 @@ mod tests {
         assert_eq!(upd_j["ok"], true);
         assert_eq!(upd_j["needs_update"], false);
 
+        // 7. 模拟 Docker healthcheck：干净 HOME 下仅传 --hub + --token 调用 whoami（无需 --worker）
+        let empty_home = tempfile::tempdir().unwrap();
+        let hc = tokio::process::Command::new(&cli_bin)
+            .env("HOME", empty_home.path())
+            .args(["whoami", "--hub", &hub_url, "--token", &"a".repeat(64), "--allow-http"])
+            .output()
+            .await
+            .expect("spawn healthcheck whoami");
+        assert!(hc.status.success(), "healthcheck whoami stderr: {}", String::from_utf8_lossy(&hc.stderr));
+
         srv.abort();
     }
 }

@@ -310,7 +310,22 @@ async fn main() -> anyhow::Result<()> {
             token,
             allow_http,
         } => {
-            let (hub, _, token) = resolve_conn(hub, String::new(), token)?;
+            let cfg = load_local_config();
+            let hub = if !hub.is_empty() {
+                hub
+            } else {
+                cfg.as_ref().map(|c| c.hub_url.clone()).unwrap_or_default()
+            }
+            .trim_end_matches('/')
+            .to_string();
+            if hub.is_empty() {
+                bail!("missing --hub (and ~/.muse-hub/config.json not found)");
+            }
+            let token = if !token.is_empty() {
+                token
+            } else {
+                load_local_token().context("missing token (pass --token or run `muse-cli switch`)")?
+            };
             check_url(&hub, allow_http)?;
 
             let res = client

@@ -1234,7 +1234,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muse-cli"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "muse-core"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "hex",
  "rand 0.8.8",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "muse-hub"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "anyhow",
  "axum",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "muse-notify"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "muse-store"
-version = "0.8.13"
+version = "0.8.14"
 dependencies = [
  "hex",
  "muse-core",
